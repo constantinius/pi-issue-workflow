@@ -1,13 +1,15 @@
 {
   "name": "pi-issue-workflow",
   "version": "0.1.0",
-  "description": "GitLab /workon issue workflow extension for Pi",
+  "description": "GitHub & GitLab /workon issue workflow extension for Pi",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/constantinius/pi-issue-workflow.git"
   },
   "keywords": [
     "pi-package",
+    "github",
+    "gh",
     "gitlab",
     "glab",
     "issues"

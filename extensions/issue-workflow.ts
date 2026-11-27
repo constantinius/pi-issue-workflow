@@ -25,6 +25,14 @@ const CACHE_TTL_MS = 60_000;
 const MAX_ISSUES = 100;
 const MAX_PICKER_VISIBLE = 10;
 
+type ForgeKind = "gitlab" | "github";
+
+interface ForgeInfo {
+	kind: ForgeKind;
+	label: "GitLab" | "GitHub";
+	host: string;
+}
+
 interface GitLabIssueSummary {
 	iid: number;
 	title: string;
@@ -40,12 +48,50 @@ interface GitLabIssueDetail {
 		system?: boolean;
 		body: string;
 		created_at: string;
-		author: { username: string };
+		author?: { username?: string } | null;
 	}>;
 }
 
+interface GitHubIssueSummary {
+	number: number;
+	title: string;
+	labels?: Array<{ name: string }>;
+	assignees?: Array<{ login: string }>;
+	updatedAt?: string;
+}
+
+interface GitHubIssueDetail {
+	title: string;
+	body?: string | null;
+	comments?: Array<{
+		body: string;
+		createdAt: string;
+		author?: { login?: string } | null;
+	}>;
+}
+
+interface NormalizedIssueSummary {
+	id: number;
+	title: string;
+	labels: string[];
+	assignees: string[];
+	updatedAt?: string;
+}
+
+interface NormalizedIssueComment {
+	author: string;
+	createdAt: string;
+	body: string;
+}
+
+interface NormalizedIssueDetail {
+	title: string;
+	description: string;
+	comments: NormalizedIssueComment[];
+}
+
 interface EnrichedIssue {
-	iid: number;
+	id: number;
 	title: string;
 	labels: string[];
 	assignees: string[];
@@ -58,6 +104,7 @@ interface EnrichedIssue {
 
 interface IssueCache {
 	cwd: string;
+	forge: ForgeInfo;
 	fetchedAt: number;
 	issues: EnrichedIssue[];
 }
@@ -86,6 +133,43 @@ async function execCmd(
 		throw new Error(result.stderr.trim() || `${command} exited with code ${result.code}`);
 	}
 	return result.stdout;
+}
+
+function extractRemoteHost(remoteUrl: string): string | undefined {
+	const scpMatch = remoteUrl.match(/^(?:[^@]+@)?([^:/]+):.+$/);
+	if (scpMatch && !remoteUrl.includes("://")) {
+		return scpMatch[1]?.toLowerCase();
+	}
+	try {
+		return new URL(remoteUrl).hostname.toLowerCase();
+	} catch {
+		return undefined;
+	}
+}
+
+async function detectDefaultBranch(pi: ExtensionAPI, cwd: string): Promise<string> {
+	const symRef = await pi.exec("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], {
+		cwd,
+		timeout: 3_000,
+	});
+	if (symRef.code === 0) {
+		const branch = symRef.stdout.trim().replace(/^origin\//, "");
+		if (branch) return branch;
+	}
+
+	const hasMain = await pi.exec("git", ["show-ref", "--verify", "--quiet", "refs/heads/main"], {
+		cwd,
+		timeout: 3_000,
+	});
+	if (hasMain.code === 0) return "main";
+
+	const hasMaster = await pi.exec("git", ["show-ref", "--verify", "--quiet", "refs/heads/master"], {
+		cwd,
+		timeout: 3_000,
+	});
+	if (hasMaster.code === 0) return "master";
+
+	return "main";
 }
 
 function readLastSessionName(content: string): string | undefined {
@@ -201,8 +285,12 @@ function computePriorityBucket(params: {
 	labelsLower: Set<string>;
 }): number {
 	const { hasContinue, isAssignedToMe, isUnassigned, labelsLower } = params;
-	const isDoing = labelsLower.has("doing") || labelsLower.has("in progress");
-	const isTodo = labelsLower.has("to do") || labelsLower.has("todo");
+	const isDoing =
+		labelsLower.has("doing") ||
+		labelsLower.has("in progress") ||
+		labelsLower.has("status: in progress") ||
+		labelsLower.has("wip");
+	const isTodo = labelsLower.has("to do") || labelsLower.has("todo") || labelsLower.has("ready");
 	const isDeferred = labelsLower.has("on hold") || labelsLower.has("blocked") || labelsLower.has("wontfix");
 	const isDiscussion = labelsLower.has("to be discussed");
 
@@ -217,19 +305,20 @@ function computePriorityBucket(params: {
 }
 
 function enrichAndSortIssues(
-	rawIssues: GitLabIssueSummary[],
+	rawIssues: NormalizedIssueSummary[],
 	branchIssueIds: Set<number>,
 	sessionIssueIds: Set<number>,
 	currentUser: string | undefined,
 ): EnrichedIssue[] {
 	const enriched = rawIssues.map((raw): EnrichedIssue => {
 		const title = normalizeSingleLine(raw.title);
-		const labels = raw.labels ?? [];
+		const labels = raw.labels;
 		const labelsLower = new Set(labels.map((l) => l.toLowerCase()));
-		const assignees = (raw.assignees ?? []).map((a) => a.username).filter(Boolean);
-		const isAssignedToMe = currentUser !== undefined && assignees.includes(currentUser);
+		const assignees = raw.assignees;
+		const isAssignedToMe =
+			currentUser !== undefined && assignees.some((u) => u.toLowerCase() === currentUser.toLowerCase());
 		const isUnassigned = assignees.length === 0;
-		const hasContinue = branchIssueIds.has(raw.iid) || sessionIssueIds.has(raw.iid);
+		const hasContinue = branchIssueIds.has(raw.id) || sessionIssueIds.has(raw.id);
 
 		const tags: string[] = [];
 		if (hasContinue) tags.push("continue");
@@ -238,7 +327,7 @@ function enrichAndSortIssues(
 		}
 		tags.push(...labels);
 
-		const updatedAtMs = raw.updated_at ? Date.parse(raw.updated_at) || 0 : 0;
+		const updatedAtMs = raw.updatedAt ? Date.parse(raw.updatedAt) || 0 : 0;
 		const priorityBucket = computePriorityBucket({
 			hasContinue,
 			isAssignedToMe,
@@ -247,7 +336,7 @@ function enrichAndSortIssues(
 		});
 
 		return {
-			iid: raw.iid,
+			id: raw.id,
 			title,
 			labels,
 			assignees,
@@ -266,14 +355,14 @@ function enrichAndSortIssues(
 		if (b.updatedAtMs !== a.updatedAtMs) {
 			return b.updatedAtMs - a.updatedAtMs;
 		}
-		return b.iid - a.iid;
+		return b.id - a.id;
 	});
 
 	return enriched;
 }
 
 function getIssueSearchText(issue: EnrichedIssue): string {
-	return `#${issue.iid} ${issue.iid} ${issue.title} ${issue.tags.join(" ")} ${issue.assignees.join(" ")}`;
+	return `#${issue.id} ${issue.id} ${issue.title} ${issue.tags.join(" ")} ${issue.assignees.join(" ")}`;
 }
 
 function filterIssues(issues: EnrichedIssue[], rawQuery: string): EnrichedIssue[] {
@@ -282,10 +371,10 @@ function filterIssues(issues: EnrichedIssue[], rawQuery: string): EnrichedIssue[
 
 	const numericQuery = query.replace(/^#/, "");
 	if (/^\d+$/.test(numericQuery)) {
-		const exact = issues.filter((i) => String(i.iid) === numericQuery);
-		const prefix = issues.filter((i) => String(i.iid) !== numericQuery && String(i.iid).startsWith(numericQuery));
-		const seen = new Set([...exact, ...prefix].map((i) => i.iid));
-		const fuzzyRest = fuzzyFilter(issues, numericQuery, getIssueSearchText).filter((i) => !seen.has(i.iid));
+		const exact = issues.filter((i) => String(i.id) === numericQuery);
+		const prefix = issues.filter((i) => String(i.id) !== numericQuery && String(i.id).startsWith(numericQuery));
+		const seen = new Set([...exact, ...prefix].map((i) => i.id));
+		const fuzzyRest = fuzzyFilter(issues, numericQuery, getIssueSearchText).filter((i) => !seen.has(i.id));
 		return [...exact, ...prefix, ...fuzzyRest];
 	}
 
@@ -293,7 +382,7 @@ function filterIssues(issues: EnrichedIssue[], rawQuery: string): EnrichedIssue[
 }
 
 function formatPlainIssueOption(issue: EnrichedIssue, idWidth: number): string {
-	const idCol = `#${issue.iid}`.padEnd(idWidth + 2, " ");
+	const idCol = `#${issue.id}`.padEnd(idWidth + 2, " ");
 	const suffix = issue.tags.length > 0 ? `  [${issue.tags.join(", ")}]` : "";
 	return `${idCol}${issue.title}${suffix}`;
 }
@@ -325,6 +414,7 @@ class IssuePickerComponent extends Container implements Focusable {
 		tui: TUI;
 		theme: Theme;
 		keybindings: KeybindingsManager;
+		forgeLabel: string;
 		issues: EnrichedIssue[];
 		initialQuery?: string;
 		onDone: (issueId: string | null) => void;
@@ -336,11 +426,13 @@ class IssuePickerComponent extends Container implements Focusable {
 		this.issues = params.issues;
 		this.filtered = params.issues;
 		this.onDone = params.onDone;
-		this.idWidth = Math.max(3, ...params.issues.map((i) => `#${i.iid}`.length));
+		this.idWidth = Math.max(3, ...params.issues.map((i) => `#${i.id}`.length));
 
 		this.addChild(new DynamicBorder((s) => this.theme.fg("accent", s)));
 		this.addChild(new Spacer(1));
-		this.addChild(new Text(this.theme.fg("accent", this.theme.bold("Select GitLab issue to work on")), 1, 0));
+		this.addChild(
+			new Text(this.theme.fg("accent", this.theme.bold(`Select ${params.forgeLabel} issue to work on`)), 1, 0),
+		);
 
 		this.searchInput = new Input({
 			prompt: "  > ",
@@ -401,14 +493,14 @@ class IssuePickerComponent extends Container implements Focusable {
 			this.listContainer.addChild(new Spacer(1));
 			const meta = selected.tags.length > 0 ? ` (${selected.tags.join(" · ")})` : "";
 			this.listContainer.addChild(
-				new Text(this.theme.fg("muted", `  #${selected.iid}: ${selected.title}${meta}`), 0, 0),
+				new Text(this.theme.fg("muted", `  #${selected.id}: ${selected.title}${meta}`), 0, 0),
 			);
 		}
 	}
 
 	private createRowComponent(issue: EnrichedIssue, isSelected: boolean) {
 		const theme = this.theme;
-		const idText = `#${issue.iid}`.padEnd(this.idWidth + 2, " ");
+		const idText = `#${issue.id}`.padEnd(this.idWidth + 2, " ");
 		const suffix = issue.tags.length > 0 ? `  [${issue.tags.join(", ")}]` : "";
 
 		return {
@@ -466,7 +558,7 @@ class IssuePickerComponent extends Container implements Focusable {
 		if (kb.matches(data, "tui.select.confirm")) {
 			const selected = this.filtered[this.selectedIndex];
 			if (selected) {
-				this.onDone(String(selected.iid));
+				this.onDone(String(selected.id));
 			}
 			return;
 		}
@@ -495,27 +587,180 @@ class IssuePickerComponent extends Container implements Focusable {
 export default function issueWorkflowExtension(pi: ExtensionAPI) {
 	let currentCwd = process.cwd();
 	let currentSessionDir: string | undefined;
-	let cachedUsername: string | null | undefined;
+	const forgeCache = new Map<string, ForgeInfo>();
+	const usernameCache = new Map<string, string | null>();
 	let issueCache: IssueCache | undefined;
-	let inflightLoad: { cwd: string; promise: Promise<EnrichedIssue[]> } | undefined;
+	let inflightLoad: { cwd: string; promise: Promise<IssueCache> } | undefined;
 	let backgroundAbort: AbortController | undefined;
 
-	async function getCurrentUsername(cwd: string, signal?: AbortSignal): Promise<string | undefined> {
-		if (cachedUsername !== undefined) {
-			return cachedUsername ?? undefined;
+	async function detectForge(cwd: string, signal?: AbortSignal): Promise<ForgeInfo> {
+		const cached = forgeCache.get(cwd);
+		if (cached) return cached;
+
+		const remotesOut = await execCmd(pi, "git", ["remote", "-v"], cwd, { signal, timeout: 5_000 });
+		const remotes: Array<{ name: string; url: string }> = [];
+		for (const line of remotesOut.split("\n")) {
+			const cols = line.trim().split(/\s+/);
+			if (cols[0] && cols[1]) {
+				remotes.push({ name: cols[0], url: cols[1] });
+			}
 		}
-		const res = await pi.exec("glab", ["api", "user"], { cwd, signal, timeout: 8_000 });
+
+		if (remotes.length === 0) {
+			throw new Error("No git remotes configured in this repository");
+		}
+
+		const preferred =
+			remotes.find((r) => r.name === "origin") ?? remotes.find((r) => r.name === "upstream") ?? remotes[0]!;
+		const host = extractRemoteHost(preferred.url) ?? "unknown";
+
+		let forge: ForgeInfo | undefined;
+		if (host === "github.com" || host.includes("github")) {
+			forge = { kind: "github", label: "GitHub", host };
+		} else if (host === "gitlab.com" || host.includes("gitlab")) {
+			forge = { kind: "gitlab", label: "GitLab", host };
+		} else {
+			const [glabProbe, ghProbe] = await Promise.all([
+				pi.exec("glab", ["repo", "view", "-F", "json"], { cwd, signal, timeout: 6_000 }),
+				pi.exec("gh", ["repo", "view", "--json", "name"], { cwd, signal, timeout: 6_000 }),
+			]);
+			if (glabProbe.code === 0) {
+				forge = { kind: "gitlab", label: "GitLab", host };
+			} else if (ghProbe.code === 0) {
+				forge = { kind: "github", label: "GitHub", host };
+			}
+		}
+
+		if (!forge) {
+			throw new Error(`Unsupported git host "${host}" (neither glab nor gh recognized this repository)`);
+		}
+
+		forgeCache.set(cwd, forge);
+		return forge;
+	}
+
+	async function getCurrentUsername(forge: ForgeInfo, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
+		const cacheKey = `${forge.kind}:${forge.host}`;
+		if (usernameCache.has(cacheKey)) {
+			return usernameCache.get(cacheKey) ?? undefined;
+		}
+
+		const res =
+			forge.kind === "github"
+				? await pi.exec("gh", ["api", "user"], { cwd, signal, timeout: 8_000 })
+				: await pi.exec("glab", ["api", "user"], { cwd, signal, timeout: 8_000 });
+
 		if (res.code !== 0) {
-			cachedUsername = null;
+			usernameCache.set(cacheKey, null);
 			return undefined;
 		}
+
 		try {
+			if (forge.kind === "github") {
+				const parsed = JSON.parse(res.stdout) as { login?: string };
+				const login = parsed.login ?? null;
+				usernameCache.set(cacheKey, login);
+				return login ?? undefined;
+			}
 			const parsed = JSON.parse(res.stdout) as { username?: string };
-			cachedUsername = parsed.username ?? null;
-			return cachedUsername ?? undefined;
+			const username = parsed.username ?? null;
+			usernameCache.set(cacheKey, username);
+			return username ?? undefined;
 		} catch {
-			cachedUsername = null;
+			usernameCache.set(cacheKey, null);
 			return undefined;
+		}
+	}
+
+	async function listOpenIssuesFromForge(
+		forge: ForgeInfo,
+		cwd: string,
+		signal?: AbortSignal,
+	): Promise<NormalizedIssueSummary[]> {
+		if (forge.kind === "github") {
+			const out = await execCmd(
+				pi,
+				"gh",
+				[
+					"issue",
+					"list",
+					"--state",
+					"open",
+					"--limit",
+					String(MAX_ISSUES),
+					"--json",
+					"number,title,labels,assignees,updatedAt",
+				],
+				cwd,
+				{ signal, timeout: 15_000 },
+			);
+			const raw = JSON.parse(out) as GitHubIssueSummary[];
+			return raw.map((item) => ({
+				id: item.number,
+				title: item.title,
+				labels: (item.labels ?? []).map((l) => l.name).filter(Boolean),
+				assignees: (item.assignees ?? []).map((a) => a.login).filter(Boolean),
+				updatedAt: item.updatedAt,
+			}));
+		}
+
+		const out = await execCmd(pi, "glab", ["issue", "list", "-O", "json", "-P", String(MAX_ISSUES)], cwd, {
+			signal,
+			timeout: 15_000,
+		});
+		const raw = JSON.parse(out) as GitLabIssueSummary[];
+		return raw.map((item) => ({
+			id: item.iid,
+			title: item.title,
+			labels: item.labels ?? [],
+			assignees: (item.assignees ?? []).map((a) => a.username).filter(Boolean),
+			updatedAt: item.updated_at,
+		}));
+	}
+
+	async function viewIssueDetailFromForge(
+		forge: ForgeInfo,
+		issueId: string,
+		cwd: string,
+	): Promise<NormalizedIssueDetail> {
+		if (forge.kind === "github") {
+			const out = await execCmd(pi, "gh", ["issue", "view", issueId, "--json", "title,body,comments"], cwd, {
+				timeout: 15_000,
+			});
+			const data = JSON.parse(out) as GitHubIssueDetail;
+			return {
+				title: data.title.trim(),
+				description: data.body ?? "",
+				comments: (data.comments ?? []).map((c) => ({
+					author: c.author?.login ?? "ghost",
+					createdAt: c.createdAt,
+					body: c.body,
+				})),
+			};
+		}
+
+		const out = await execCmd(pi, "glab", ["issue", "view", issueId, "-c", "-F", "json"], cwd, {
+			timeout: 15_000,
+		});
+		const data = JSON.parse(out) as GitLabIssueDetail;
+		return {
+			title: data.title.trim(),
+			description: data.description ?? "",
+			comments: (data.Notes ?? [])
+				.filter((note) => !note.system)
+				.map((note) => ({
+					author: note.author?.username ?? "unknown",
+					createdAt: note.created_at,
+					body: note.body,
+				})),
+		};
+	}
+
+	async function assignIssueToSelf(forge: ForgeInfo, issueId: string, cwd: string): Promise<void> {
+		if (forge.kind === "github") {
+			await execCmd(pi, "gh", ["issue", "edit", issueId, "--add-assignee", "@me"], cwd).catch(() => {});
+		} else {
+			await execCmd(pi, "glab", ["issue", "update", issueId, "--assignee", "@me"], cwd).catch(() => {});
 		}
 	}
 
@@ -523,39 +768,38 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 		cwd: string,
 		sessionDir: string | undefined,
 		signal?: AbortSignal,
-	): Promise<EnrichedIssue[]> {
+	): Promise<IssueCache> {
 		const repoName = path.basename(cwd);
+		const forge = await detectForge(cwd, signal);
 
-		const [issuesOut, branchesRes, username, sessionMap] = await Promise.all([
-			execCmd(pi, "glab", ["issue", "list", "-O", "json", "-P", String(MAX_ISSUES)], cwd, {
-				signal,
-				timeout: 15_000,
-			}),
+		const [rawIssues, branchesRes, username, sessionMap] = await Promise.all([
+			listOpenIssuesFromForge(forge, cwd, signal),
 			pi.exec("git", ["branch", "-a"], { cwd, signal, timeout: 5_000 }),
-			getCurrentUsername(cwd, signal),
+			getCurrentUsername(forge, cwd, signal),
 			sessionDir ? scanIssueSessions(sessionDir, repoName) : Promise.resolve(new Map<number, string>()),
 		]);
 
-		const rawIssues = JSON.parse(issuesOut) as GitLabIssueSummary[];
 		const branchIds = branchesRes.code === 0 ? extractBranchIssueIds(branchesRes.stdout) : new Set<number>();
 		const sessionIds = new Set(sessionMap.keys());
 		const issues = enrichAndSortIssues(rawIssues, branchIds, sessionIds, username);
 
-		issueCache = {
+		const entry: IssueCache = {
 			cwd,
+			forge,
 			fetchedAt: Date.now(),
 			issues,
 		};
-		return issues;
+		issueCache = entry;
+		return entry;
 	}
 
 	function loadIssuesWithCache(
 		cwd: string,
 		sessionDir: string | undefined,
 		options?: { force?: boolean; signal?: AbortSignal },
-	): Promise<EnrichedIssue[]> {
+	): Promise<IssueCache> {
 		if (!options?.force && issueCache && issueCache.cwd === cwd && Date.now() - issueCache.fetchedAt < CACHE_TTL_MS) {
-			return Promise.resolve(issueCache.issues);
+			return Promise.resolve(issueCache);
 		}
 		if (!options?.force && inflightLoad && inflightLoad.cwd === cwd) {
 			return inflightLoad.promise;
@@ -578,7 +822,7 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 		const controller = new AbortController();
 		backgroundAbort = controller;
 		void fetchIssues(cwd, sessionDir, controller.signal).catch(() => {
-			// Silently ignore in non-GitLab repositories or when offline
+			// Silently ignore in unsupported repositories or when offline
 		});
 	}
 
@@ -595,7 +839,8 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 			}
 		} else {
 			try {
-				issues = await loadIssuesWithCache(currentCwd, currentSessionDir);
+				const loaded = await loadIssuesWithCache(currentCwd, currentSessionDir);
+				issues = loaded.issues;
 			} catch {
 				return null;
 			}
@@ -606,9 +851,9 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 		const filtered = filterIssues(issues, argumentPrefix);
 		if (filtered.length === 0) return null;
 
-		const idWidth = Math.max(3, ...issues.map((i) => `#${i.iid}`.length));
+		const idWidth = Math.max(3, ...issues.map((i) => `#${i.id}`.length));
 		return filtered.map((issue) => ({
-			value: String(issue.iid),
+			value: String(issue.id),
 			label: formatPlainIssueOption(issue, idWidth),
 		}));
 	}
@@ -673,38 +918,41 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 
 		if (ctx.mode !== "tui") {
 			try {
-				const issues = await loadIssuesWithCache(cwd, sessionDir, { force: true });
+				const { forge, issues } = await loadIssuesWithCache(cwd, sessionDir, { force: true });
 				if (issues.length === 0) {
-					ctx.ui.notify("No open GitLab issues found.", "info");
+					ctx.ui.notify(`No open ${forge.label} issues found.`, "info");
 					return undefined;
 				}
 				const filtered = initialQuery ? filterIssues(issues, initialQuery) : issues;
 				if (filtered.length === 0) {
-					ctx.ui.notify(`No open GitLab issues matching "${initialQuery}".`, "info");
+					ctx.ui.notify(`No open ${forge.label} issues matching "${initialQuery}".`, "info");
 					return undefined;
 				}
-				const idWidth = Math.max(3, ...filtered.map((i) => `#${i.iid}`.length));
+				const idWidth = Math.max(3, ...filtered.map((i) => `#${i.id}`.length));
 				const options = filtered.map((i) => formatPlainIssueOption(i, idWidth));
-				const choice = await ctx.ui.select("Select GitLab issue to work on", options);
+				const choice = await ctx.ui.select(`Select ${forge.label} issue to work on`, options);
 				const match = choice?.match(/^#(\d+)\b/);
 				return match?.[1];
 			} catch (err) {
-				ctx.ui.notify(`Failed to load GitLab issues: ${getErrorMessage(err)}`, "error");
+				ctx.ui.notify(`Failed to load issues: ${getErrorMessage(err)}`, "error");
 				return undefined;
 			}
 		}
 
 		type LoadOutcome =
-			| { status: "ok"; issues: EnrichedIssue[] }
+			| { status: "ok"; data: IssueCache }
 			| { status: "cancelled" }
 			| { status: "error"; message: string };
 
+		const cachedForgeLabel = forgeCache.get(cwd)?.label;
+		const loaderText = cachedForgeLabel ? `Loading ${cachedForgeLabel} issues...` : "Loading issues...";
+
 		const outcome = await ctx.ui.custom<LoadOutcome>((tui, theme, _kb, done) => {
-			const loader = new BorderedLoader(tui, theme, "Loading GitLab issues...");
+			const loader = new BorderedLoader(tui, theme, loaderText);
 			loader.onAbort = () => done({ status: "cancelled" });
 
 			loadIssuesWithCache(cwd, sessionDir, { force: true, signal: loader.signal })
-				.then((issues) => done({ status: "ok", issues }))
+				.then((data) => done({ status: "ok", data }))
 				.catch((err) => {
 					if (loader.signal.aborted) {
 						done({ status: "cancelled" });
@@ -720,11 +968,13 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 			return undefined;
 		}
 		if (outcome.status === "error") {
-			ctx.ui.notify(`Failed to load GitLab issues: ${outcome.message}`, "error");
+			ctx.ui.notify(`Failed to load issues: ${outcome.message}`, "error");
 			return undefined;
 		}
-		if (outcome.issues.length === 0) {
-			ctx.ui.notify("No open GitLab issues found.", "info");
+
+		const { forge, issues } = outcome.data;
+		if (issues.length === 0) {
+			ctx.ui.notify(`No open ${forge.label} issues found.`, "info");
 			return undefined;
 		}
 
@@ -734,12 +984,13 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 					tui,
 					theme,
 					keybindings,
-					issues: outcome.issues,
+					forgeLabel: forge.label,
+					issues,
 					initialQuery,
 					onDone: done,
 				}),
 			{
-				blocked: { kind: "question", message: "Select GitLab issue to work on" },
+				blocked: { kind: "question", message: `Select ${forge.label} issue to work on` },
 			},
 		);
 
@@ -751,16 +1002,15 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 		const repoName = path.basename(cwd);
 		const sessionPrefix = `${repoName}-${issueId}`;
 
-		ctx.ui.notify(`Evaluating workspace for issue ${issueId}...`, "info");
+		ctx.ui.notify(`Evaluating workspace for issue #${issueId}...`, "info");
 
 		try {
-			// 1. Fetch JSON info via glab
-			const jsonOut = await execCmd(pi, "glab", ["issue", "view", issueId, "-c", "-F", "json"], cwd, {
-				timeout: 15_000,
-			});
-			const issueData = JSON.parse(jsonOut) as GitLabIssueDetail;
+			const forge = await detectForge(cwd);
 
-			const issueTitle = issueData.title.trim();
+			// 1. Fetch issue details + comments via gh or glab
+			const issueData = await viewIssueDetailFromForge(forge, issueId, cwd);
+
+			const issueTitle = issueData.title;
 			const slugifiedTitle = issueTitle
 				.toLowerCase()
 				.replace(/[^a-z0-9]+/g, "-")
@@ -768,14 +1018,12 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 			const fullSessionName = `${sessionPrefix}: ${issueTitle}`;
 
 			// 2. Format issue body and comments
-			let formattedIssue = `### Issue #${issueId}: ${issueTitle}\n\n**Description:**\n${issueData.description ?? ""}\n`;
+			let formattedIssue = `### Issue #${issueId}: ${issueTitle}\n\n**Description:**\n${issueData.description}\n`;
 
-			if (issueData.Notes && issueData.Notes.length > 0) {
+			if (issueData.comments.length > 0) {
 				formattedIssue += `\n**Comments:**\n`;
-				for (const note of issueData.Notes) {
-					if (!note.system) {
-						formattedIssue += `\n---\n**@${note.author.username}** (${new Date(note.created_at).toLocaleString()}):\n${note.body}\n`;
-					}
+				for (const comment of issueData.comments) {
+					formattedIssue += `\n---\n**@${comment.author}** (${new Date(comment.createdAt).toLocaleString()}):\n${comment.body}\n`;
 				}
 			}
 
@@ -788,12 +1036,15 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 
 			if (isContinuing) {
 				// --- CONTINUE FLOW ---
-				const branchName = branches[0].trim().replace(/^\*\s*/, "").replace("remotes/origin/", "");
+				const branchName = branches[0]
+					.trim()
+					.replace(/^\*\s*/, "")
+					.replace(/^remotes\/[^/]+\//, "");
 				ctx.ui.notify(`Found existing branch: ${branchName}`, "info");
 
 				await execCmd(pi, "git", ["checkout", branchName], cwd);
 				await execCmd(pi, "git", ["pull"], cwd).catch(() => {});
-				await execCmd(pi, "glab", ["issue", "update", issueId, "--assignee", "@me"], cwd).catch(() => {});
+				await assignIssueToSelf(forge, issueId, cwd);
 
 				const gitStatus = await execCmd(pi, "git", ["status"], cwd);
 				const gitLog = await execCmd(pi, "git", ["log", "-n", "3", "--oneline"], cwd).catch(
@@ -803,15 +1054,16 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 				contextText = `${formattedIssue}\n\n#### Current Git Status\n\`\`\`\n${gitStatus}\n\`\`\`\n\n#### Recent Commits\n\`\`\`\n${gitLog}\n\`\`\``;
 			} else {
 				// --- START FLOW ---
-				ctx.ui.notify(`Starting new branch for issue ${issueId}...`, "info");
+				ctx.ui.notify(`Starting new branch for issue #${issueId}...`, "info");
 
 				const branchName = `issue/${issueId}-${slugifiedTitle}`;
+				const defaultBranch = await detectDefaultBranch(pi, cwd);
 
-				await execCmd(pi, "git", ["checkout", "main"], cwd);
+				await execCmd(pi, "git", ["checkout", defaultBranch], cwd);
 				await execCmd(pi, "git", ["pull"], cwd).catch(() => {});
 				await execCmd(pi, "git", ["checkout", "-b", branchName], cwd);
 
-				await execCmd(pi, "glab", ["issue", "update", issueId, "--assignee", "@me"], cwd).catch(() => {});
+				await assignIssueToSelf(forge, issueId, cwd);
 
 				contextText = formattedIssue;
 			}
@@ -855,7 +1107,7 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 	}
 
 	pi.registerCommand("workon", {
-		description: "Start or continue working on a GitLab issue",
+		description: "Start or continue working on a GitHub or GitLab issue",
 		getArgumentCompletions: (argumentPrefix) => getIssueAutocompleteItems(argumentPrefix),
 		handler: async (args, ctx) => {
 			const trimmed = args.trim();
