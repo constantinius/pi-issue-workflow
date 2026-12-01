@@ -31,6 +31,7 @@ interface ForgeInfo {
 	kind: ForgeKind;
 	label: "GitLab" | "GitHub";
 	host: string;
+	remote: string;
 }
 
 interface GitLabIssueSummary {
@@ -147,13 +148,13 @@ function extractRemoteHost(remoteUrl: string): string | undefined {
 	}
 }
 
-async function detectDefaultBranch(pi: ExtensionAPI, cwd: string): Promise<string> {
-	const symRef = await pi.exec("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], {
+async function detectDefaultBranch(pi: ExtensionAPI, cwd: string, remote = "origin"): Promise<string> {
+	const symRef = await pi.exec("git", ["symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`], {
 		cwd,
 		timeout: 3_000,
 	});
 	if (symRef.code === 0) {
-		const branch = symRef.stdout.trim().replace(/^origin\//, "");
+		const branch = symRef.stdout.trim().replace(new RegExp(`^${escapeRegex(remote)}/`), "");
 		if (branch) return branch;
 	}
 
@@ -616,18 +617,18 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 
 		let forge: ForgeInfo | undefined;
 		if (host === "github.com" || host.includes("github")) {
-			forge = { kind: "github", label: "GitHub", host };
+			forge = { kind: "github", label: "GitHub", host, remote: preferred.name };
 		} else if (host === "gitlab.com" || host.includes("gitlab")) {
-			forge = { kind: "gitlab", label: "GitLab", host };
+			forge = { kind: "gitlab", label: "GitLab", host, remote: preferred.name };
 		} else {
 			const [glabProbe, ghProbe] = await Promise.all([
 				pi.exec("glab", ["repo", "view", "-F", "json"], { cwd, signal, timeout: 6_000 }),
 				pi.exec("gh", ["repo", "view", "--json", "name"], { cwd, signal, timeout: 6_000 }),
 			]);
 			if (glabProbe.code === 0) {
-				forge = { kind: "gitlab", label: "GitLab", host };
+				forge = { kind: "gitlab", label: "GitLab", host, remote: preferred.name };
 			} else if (ghProbe.code === 0) {
-				forge = { kind: "github", label: "GitHub", host };
+				forge = { kind: "github", label: "GitHub", host, remote: preferred.name };
 			}
 		}
 
@@ -1027,7 +1028,8 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 				}
 			}
 
-			// 3. Check if a branch already exists for this issue
+			// 3. Fetch latest remote refs, then check if a branch already exists for this issue
+			await execCmd(pi, "git", ["fetch", "--prune", forge.remote], cwd);
 			const branchesOut = await execCmd(pi, "git", ["branch", "-a"], cwd);
 			const branches = branchesOut.split("\n").filter((b) => b.toLowerCase().includes(`issue/${issueId}-`));
 
@@ -1036,14 +1038,21 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 
 			if (isContinuing) {
 				// --- CONTINUE FLOW ---
-				const branchName = branches[0]
-					.trim()
-					.replace(/^\*\s*/, "")
-					.replace(/^remotes\/[^/]+\//, "");
+				const localBranchLine = branches.find((b) => !/^\s*remotes\//.test(b));
+				const chosenLine = (localBranchLine ?? branches[0]!).trim().replace(/^\*\s*/, "");
+				const branchName = chosenLine.replace(/^remotes\/[^/]+\//, "");
+
+				const remoteLine = branches
+					.map((b) => b.trim())
+					.find((b) => b.startsWith("remotes/") && b.replace(/^remotes\/[^/]+\//, "") === branchName);
+				const remoteName = remoteLine?.match(/^remotes\/([^/]+)\//)?.[1];
+
 				ctx.ui.notify(`Found existing branch: ${branchName}`, "info");
 
 				await execCmd(pi, "git", ["checkout", branchName], cwd);
-				await execCmd(pi, "git", ["pull"], cwd).catch(() => {});
+				if (remoteName) {
+					await execCmd(pi, "git", ["pull", "--ff-only", remoteName, branchName], cwd);
+				}
 				await assignIssueToSelf(forge, issueId, cwd);
 
 				const gitStatus = await execCmd(pi, "git", ["status"], cwd);
@@ -1054,13 +1063,13 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 				contextText = `${formattedIssue}\n\n#### Current Git Status\n\`\`\`\n${gitStatus}\n\`\`\`\n\n#### Recent Commits\n\`\`\`\n${gitLog}\n\`\`\``;
 			} else {
 				// --- START FLOW ---
-				ctx.ui.notify(`Starting new branch for issue #${issueId}...`, "info");
-
 				const branchName = `issue/${issueId}-${slugifiedTitle}`;
-				const defaultBranch = await detectDefaultBranch(pi, cwd);
+				const defaultBranch = await detectDefaultBranch(pi, cwd, forge.remote);
+
+				ctx.ui.notify(`Updating ${defaultBranch} and starting ${branchName}...`, "info");
 
 				await execCmd(pi, "git", ["checkout", defaultBranch], cwd);
-				await execCmd(pi, "git", ["pull"], cwd).catch(() => {});
+				await execCmd(pi, "git", ["pull", "--ff-only", forge.remote, defaultBranch], cwd);
 				await execCmd(pi, "git", ["checkout", "-b", branchName], cwd);
 
 				await assignIssueToSelf(forge, issueId, cwd);

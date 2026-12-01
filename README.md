@@ -34,5 +34,5 @@ pi update --extensions
 - **`/workon <space>` / `Tab`** — Shows inline argument completions directly in the Pi editor.
 - **`/workon <filter>`** — Opens the interactive picker pre-filtered by `<filter>`.
 - **`/workon <id>`** (or `/workon #<id>`) — Starts or continues working on issue `<id>` directly:
-  - **Start flow** (no `issue/<id>-*` branch yet): checks out the repository's default branch (`main` / `master`), pulls, creates `issue/<id>-<slug>`, assigns the issue to `@me`, creates or switches to a `<repo>-<id>: <title>` Pi session, and posts the issue description & comments into the session.
-  - **Continue flow** (`issue/<id>-*` branch exists): checks out the branch, pulls, ensures `@me` is assigned, switches to (or creates) the `<repo>-<id>: <title>` Pi session, and posts the issue details along with `git status` and recent commits.
+  - **Start flow** (no `issue/<id>-*` branch yet): fetches latest remote refs, checks out the repository's default branch (`main` / `master`), pulls latest changes (`--ff-only`), creates `issue/<id>-<slug>`, assigns the issue to `@me`, creates or switches to a `<repo>-<id>: <title>` Pi session, and posts the issue description & comments into the session.
+  - **Continue flow** (`issue/<id>-*` branch exists locally or on remote): fetches latest remote refs, checks out the branch, pulls latest remote changes (`--ff-only`) when the branch exists on remote, ensures `@me` is assigned, switches to (or creates) the `<repo>-<id>: <title>` Pi session, and posts the issue details along with `git status` and recent commits.
