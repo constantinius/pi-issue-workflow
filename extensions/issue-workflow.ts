@@ -21,11 +21,29 @@ import {
 	truncateToWidth,
 } from "@earendil-works/pi-tui";
 
+import {
+	buildForgeIssueAssignArgs,
+	buildForgeIssueViewArgs,
+	buildIssueNaming,
+	computeExternalRepoSlug,
+	extractRemoteHost,
+	findMatchingIssueBranch,
+	type ForgeKind,
+	formatIssueContext,
+	type GitRemoteEntry,
+	isSameRepoAsRemotes,
+	type IssueWorkflowTarget,
+	looksLikeUrl,
+	type ParsedIssueUrl,
+	parseGitBranches,
+	parseGitRemotesOutput,
+	parseIssueUrl,
+	selectPreferredRemote,
+} from "../src/issue-helpers.ts";
+
 const CACHE_TTL_MS = 60_000;
 const MAX_ISSUES = 100;
 const MAX_PICKER_VISIBLE = 10;
-
-type ForgeKind = "gitlab" | "github";
 
 interface ForgeInfo {
 	kind: ForgeKind;
@@ -136,26 +154,16 @@ async function execCmd(
 	return result.stdout;
 }
 
-function extractRemoteHost(remoteUrl: string): string | undefined {
-	const scpMatch = remoteUrl.match(/^(?:[^@]+@)?([^:/]+):.+$/);
-	if (scpMatch && !remoteUrl.includes("://")) {
-		return scpMatch[1]?.toLowerCase();
-	}
-	try {
-		return new URL(remoteUrl).hostname.toLowerCase();
-	} catch {
-		return undefined;
-	}
-}
-
-async function detectDefaultBranch(pi: ExtensionAPI, cwd: string, remote = "origin"): Promise<string> {
-	const symRef = await pi.exec("git", ["symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`], {
-		cwd,
-		timeout: 3_000,
-	});
-	if (symRef.code === 0) {
-		const branch = symRef.stdout.trim().replace(new RegExp(`^${escapeRegex(remote)}/`), "");
-		if (branch) return branch;
+async function detectDefaultBranch(pi: ExtensionAPI, cwd: string, remote?: string): Promise<string> {
+	if (remote) {
+		const symRef = await pi.exec("git", ["symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`], {
+			cwd,
+			timeout: 3_000,
+		});
+		if (symRef.code === 0) {
+			const branch = symRef.stdout.trim().replace(new RegExp(`^${escapeRegex(remote)}/`), "");
+			if (branch) return branch;
+		}
 	}
 
 	const hasMain = await pi.exec("git", ["show-ref", "--verify", "--quiet", "refs/heads/main"], {
@@ -169,6 +177,14 @@ async function detectDefaultBranch(pi: ExtensionAPI, cwd: string, remote = "orig
 		timeout: 3_000,
 	});
 	if (hasMaster.code === 0) return "master";
+
+	const currentHead = await pi.exec("git", ["symbolic-ref", "--short", "HEAD"], {
+		cwd,
+		timeout: 3_000,
+	});
+	if (currentHead.code === 0 && currentHead.stdout.trim()) {
+		return currentHead.stdout.trim();
+	}
 
 	return "main";
 }
@@ -266,12 +282,8 @@ async function findSessionByPrefix(sessionDir: string, targetPrefix: string): Pr
 
 function extractBranchIssueIds(branchesOut: string): Set<number> {
 	const ids = new Set<number>();
-	for (const rawLine of branchesOut.split("\n")) {
-		const normalized = rawLine
-			.trim()
-			.replace(/^\*\s*/, "")
-			.replace(/^remotes\/[^/]+\//, "");
-		const match = normalized.match(/^issue\/(\d+)-/i);
+	for (const entry of parseGitBranches(branchesOut)) {
+		const match = entry.branchName.match(/^issue\/(\d+)(?:-|$)/i);
 		if (match) {
 			ids.add(Number(match[1]));
 		}
@@ -395,12 +407,13 @@ class IssuePickerComponent extends Container implements Focusable {
 	private readonly listContainer: Container;
 	private readonly issues: EnrichedIssue[];
 	private filtered: EnrichedIssue[];
+	private directUrlTarget: ParsedIssueUrl | undefined;
 	private selectedIndex = 0;
 	private readonly idWidth: number;
 	private readonly tui: TUI;
 	private readonly theme: Theme;
 	private readonly keybindings: KeybindingsManager;
-	private readonly onDone: (issueId: string | null) => void;
+	private readonly onDone: (issueSelection: string | null) => void;
 
 	get focused(): boolean {
 		return this._focused;
@@ -418,7 +431,7 @@ class IssuePickerComponent extends Container implements Focusable {
 		forgeLabel: string;
 		issues: EnrichedIssue[];
 		initialQuery?: string;
-		onDone: (issueId: string | null) => void;
+		onDone: (issueSelection: string | null) => void;
 	}) {
 		super();
 		this.tui = params.tui;
@@ -437,12 +450,13 @@ class IssuePickerComponent extends Container implements Focusable {
 
 		this.searchInput = new Input({
 			prompt: "  > ",
-			placeholder: "Filter by #id, title, label, or status...",
+			placeholder: "Filter by #id, title, label, status, or paste an issue URL...",
 			placeholderStyle: (text) => this.theme.fg("dim", text),
 		});
 		if (params.initialQuery) {
 			this.searchInput.setValue(params.initialQuery);
 			this.filtered = filterIssues(this.issues, params.initialQuery);
+			this.directUrlTarget = parseIssueUrl(params.initialQuery);
 		}
 		this.addChild(this.searchInput);
 		this.addChild(new Spacer(1));
@@ -452,7 +466,7 @@ class IssuePickerComponent extends Container implements Focusable {
 		this.addChild(new Spacer(1));
 
 		this.addChild(
-			new Text(this.theme.fg("dim", "  ↑↓ navigate • type to filter • enter select • esc cancel"), 0, 0),
+			new Text(this.theme.fg("dim", "  ↑↓ navigate • type to filter or paste URL • enter select • esc cancel"), 0, 0),
 		);
 		this.addChild(new DynamicBorder((s) => this.theme.fg("accent", s)));
 
@@ -463,6 +477,20 @@ class IssuePickerComponent extends Container implements Focusable {
 		this.listContainer.clear();
 
 		if (this.filtered.length === 0) {
+			if (this.directUrlTarget) {
+				const target = this.directUrlTarget;
+				const theme = this.theme;
+				this.listContainer.addChild({
+					render(width: number): string[] {
+						const line = `${theme.fg("accent", "→ ")}${theme.fg("accent", theme.bold(`Open linked issue: ${target.repoPath}#${target.issueId}`))}${theme.fg("muted", `  [${target.host}]`)}`;
+						return [truncateToWidth(line, width)];
+					},
+					invalidate(): void {},
+				});
+				this.listContainer.addChild(new Spacer(1));
+				this.listContainer.addChild(new Text(this.theme.fg("muted", `  ${target.canonicalUrl}`), 0, 0));
+				return;
+			}
 			this.listContainer.addChild(new Text(this.theme.fg("muted", "  No matching open issues"), 0, 0));
 			return;
 		}
@@ -557,6 +585,10 @@ class IssuePickerComponent extends Container implements Focusable {
 		}
 
 		if (kb.matches(data, "tui.select.confirm")) {
+			if (this.filtered.length === 0 && this.directUrlTarget) {
+				this.onDone(this.directUrlTarget.canonicalUrl);
+				return;
+			}
 			const selected = this.filtered[this.selectedIndex];
 			if (selected) {
 				this.onDone(String(selected.id));
@@ -578,6 +610,7 @@ class IssuePickerComponent extends Container implements Focusable {
 		const nextQuery = this.searchInput.getValue();
 		if (nextQuery !== prevQuery) {
 			this.filtered = filterIssues(this.issues, nextQuery);
+			this.directUrlTarget = parseIssueUrl(nextQuery);
 			this.selectedIndex = 0;
 			this.updateList();
 		}
@@ -594,25 +627,20 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 	let inflightLoad: { cwd: string; promise: Promise<IssueCache> } | undefined;
 	let backgroundAbort: AbortController | undefined;
 
+	async function listGitRemotes(cwd: string, signal?: AbortSignal): Promise<GitRemoteEntry[]> {
+		const remotesOut = await execCmd(pi, "git", ["remote", "-v"], cwd, { signal, timeout: 5_000 });
+		return parseGitRemotesOutput(remotesOut);
+	}
+
 	async function detectForge(cwd: string, signal?: AbortSignal): Promise<ForgeInfo> {
 		const cached = forgeCache.get(cwd);
 		if (cached) return cached;
 
-		const remotesOut = await execCmd(pi, "git", ["remote", "-v"], cwd, { signal, timeout: 5_000 });
-		const remotes: Array<{ name: string; url: string }> = [];
-		for (const line of remotesOut.split("\n")) {
-			const cols = line.trim().split(/\s+/);
-			if (cols[0] && cols[1]) {
-				remotes.push({ name: cols[0], url: cols[1] });
-			}
-		}
-
-		if (remotes.length === 0) {
+		const remotes = await listGitRemotes(cwd, signal);
+		const preferred = selectPreferredRemote(remotes);
+		if (!preferred) {
 			throw new Error("No git remotes configured in this repository");
 		}
-
-		const preferred =
-			remotes.find((r) => r.name === "origin") ?? remotes.find((r) => r.name === "upstream") ?? remotes[0]!;
 		const host = extractRemoteHost(preferred.url) ?? "unknown";
 
 		let forge: ForgeInfo | undefined;
@@ -638,6 +666,94 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 
 		forgeCache.set(cwd, forge);
 		return forge;
+	}
+
+	async function resolveForgeForUrl(
+		parsed: ParsedIssueUrl,
+		cwd: string,
+		remotes: GitRemoteEntry[],
+	): Promise<{ kind: ForgeKind; label: "GitLab" | "GitHub" }> {
+		if (parsed.hintedForge) {
+			return {
+				kind: parsed.hintedForge,
+				label: parsed.hintedForge === "github" ? "GitHub" : "GitLab",
+			};
+		}
+
+		const cachedLocalForge = forgeCache.get(cwd);
+		if (cachedLocalForge && cachedLocalForge.host === parsed.host) {
+			return { kind: cachedLocalForge.kind, label: cachedLocalForge.label };
+		}
+
+		const hasSameHostRemote = remotes.some((r) => extractRemoteHost(r.url) === parsed.host);
+		if (hasSameHostRemote) {
+			try {
+				const localForge = await detectForge(cwd);
+				if (localForge.host === parsed.host) {
+					return { kind: localForge.kind, label: localForge.label };
+				}
+			} catch {
+				// Fall through to probing external repo directly
+			}
+		}
+
+		const ghRepo = `${parsed.host}/${parsed.repoPath}`;
+		const [glabProbe, ghProbe] = await Promise.all([
+			pi.exec("glab", ["repo", "view", parsed.repoUrl, "-F", "json"], { cwd, timeout: 6_000 }),
+			pi.exec("gh", ["repo", "view", ghRepo, "--json", "name"], { cwd, timeout: 6_000 }),
+		]);
+		if (glabProbe.code === 0) {
+			return { kind: "gitlab", label: "GitLab" };
+		}
+		if (ghProbe.code === 0) {
+			return { kind: "github", label: "GitHub" };
+		}
+
+		throw new Error(
+			`Unsupported git host "${parsed.host}" (neither glab nor gh recognized "${parsed.repoPath}")`,
+		);
+	}
+
+	async function resolveIssueTarget(
+		input: { issueId: string } | { parsedUrl: ParsedIssueUrl },
+		cwd: string,
+	): Promise<{ target: IssueWorkflowTarget; gitRemote?: string }> {
+		if ("issueId" in input) {
+			const forge = await detectForge(cwd);
+			return {
+				target: {
+					id: input.issueId,
+					forgeKind: forge.kind,
+					forgeLabel: forge.label,
+					host: forge.host,
+					isExternal: false,
+				},
+				gitRemote: forge.remote,
+			};
+		}
+
+		const { parsedUrl } = input;
+		const remotes = await listGitRemotes(cwd);
+		const preferredRemote = selectPreferredRemote(remotes);
+		const forge = await resolveForgeForUrl(parsedUrl, cwd, remotes);
+		const sameRepo = isSameRepoAsRemotes(parsedUrl, remotes);
+		const repoName = path.basename(cwd);
+		const externalRepoSlug = sameRepo ? undefined : computeExternalRepoSlug(parsedUrl, repoName, remotes);
+
+		return {
+			target: {
+				id: parsedUrl.issueId,
+				forgeKind: forge.kind,
+				forgeLabel: forge.label,
+				host: parsedUrl.host,
+				repoPath: parsedUrl.repoPath,
+				repoUrl: parsedUrl.repoUrl,
+				canonicalUrl: parsedUrl.canonicalUrl,
+				isExternal: !sameRepo,
+				externalRepoSlug,
+			},
+			gitRemote: preferredRemote?.name,
+		};
 	}
 
 	async function getCurrentUsername(forge: ForgeInfo, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -720,14 +836,13 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 	}
 
 	async function viewIssueDetailFromForge(
-		forge: ForgeInfo,
-		issueId: string,
+		target: IssueWorkflowTarget,
 		cwd: string,
 	): Promise<NormalizedIssueDetail> {
-		if (forge.kind === "github") {
-			const out = await execCmd(pi, "gh", ["issue", "view", issueId, "--json", "title,body,comments"], cwd, {
-				timeout: 15_000,
-			});
+		const { command, args } = buildForgeIssueViewArgs(target);
+		const out = await execCmd(pi, command, args, cwd, { timeout: 15_000 });
+
+		if (target.forgeKind === "github") {
 			const data = JSON.parse(out) as GitHubIssueDetail;
 			return {
 				title: data.title.trim(),
@@ -740,9 +855,6 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 			};
 		}
 
-		const out = await execCmd(pi, "glab", ["issue", "view", issueId, "-c", "-F", "json"], cwd, {
-			timeout: 15_000,
-		});
 		const data = JSON.parse(out) as GitLabIssueDetail;
 		return {
 			title: data.title.trim(),
@@ -757,12 +869,9 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 		};
 	}
 
-	async function assignIssueToSelf(forge: ForgeInfo, issueId: string, cwd: string): Promise<void> {
-		if (forge.kind === "github") {
-			await execCmd(pi, "gh", ["issue", "edit", issueId, "--add-assignee", "@me"], cwd).catch(() => {});
-		} else {
-			await execCmd(pi, "glab", ["issue", "update", issueId, "--assignee", "@me"], cwd).catch(() => {});
-		}
+	async function assignIssueToSelf(target: IssueWorkflowTarget, cwd: string): Promise<void> {
+		const { command, args } = buildForgeIssueAssignArgs(target);
+		await execCmd(pi, command, args, cwd).catch(() => {});
 	}
 
 	async function fetchIssues(
@@ -828,7 +937,7 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 	}
 
 	async function getIssueAutocompleteItems(argumentPrefix: string): Promise<AutocompleteItem[] | null> {
-		if (/^#?\d+\s/.test(argumentPrefix)) {
+		if (/^#?\d+\s/.test(argumentPrefix) || looksLikeUrl(argumentPrefix)) {
 			return null;
 		}
 
@@ -998,62 +1107,56 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 		return picked ?? undefined;
 	}
 
-	async function runWorkOnIssue(issueId: string, ctx: ExtensionCommandContext): Promise<void> {
+	async function runWorkOnIssue(
+		input: { issueId: string } | { parsedUrl: ParsedIssueUrl },
+		ctx: ExtensionCommandContext,
+	): Promise<void> {
 		const cwd = ctx.sessionManager.getCwd();
 		const repoName = path.basename(cwd);
-		const sessionPrefix = `${repoName}-${issueId}`;
+		const initialRef = "issueId" in input ? `#${input.issueId}` : `${input.parsedUrl.repoPath}#${input.parsedUrl.issueId}`;
 
-		ctx.ui.notify(`Evaluating workspace for issue #${issueId}...`, "info");
+		ctx.ui.notify(`Evaluating workspace for issue ${initialRef}...`, "info");
 
 		try {
-			const forge = await detectForge(cwd);
+			const { target, gitRemote } = await resolveIssueTarget(input, cwd);
 
 			// 1. Fetch issue details + comments via gh or glab
-			const issueData = await viewIssueDetailFromForge(forge, issueId, cwd);
-
-			const issueTitle = issueData.title;
-			const slugifiedTitle = issueTitle
-				.toLowerCase()
-				.replace(/[^a-z0-9]+/g, "-")
-				.replace(/^-|-$/g, "");
-			const fullSessionName = `${sessionPrefix}: ${issueTitle}`;
+			const issueData = await viewIssueDetailFromForge(target, cwd);
+			const naming = buildIssueNaming(target, repoName, issueData.title);
 
 			// 2. Format issue body and comments
-			let formattedIssue = `### Issue #${issueId}: ${issueTitle}\n\n**Description:**\n${issueData.description}\n`;
-
-			if (issueData.comments.length > 0) {
-				formattedIssue += `\n**Comments:**\n`;
-				for (const comment of issueData.comments) {
-					formattedIssue += `\n---\n**@${comment.author}** (${new Date(comment.createdAt).toLocaleString()}):\n${comment.body}\n`;
-				}
-			}
+			const formattedIssue = formatIssueContext({
+				target,
+				title: issueData.title,
+				description: issueData.description,
+				comments: issueData.comments,
+			});
 
 			// 3. Fetch latest remote refs, then check if a branch already exists for this issue
-			await execCmd(pi, "git", ["fetch", "--prune", forge.remote], cwd);
+			if (gitRemote) {
+				await execCmd(pi, "git", ["fetch", "--prune", gitRemote], cwd);
+			}
 			const branchesOut = await execCmd(pi, "git", ["branch", "-a"], cwd);
-			const branches = branchesOut.split("\n").filter((b) => b.toLowerCase().includes(`issue/${issueId}-`));
+			const matchedBranch = findMatchingIssueBranch(branchesOut, naming.branchBase);
 
-			const isContinuing = branches.length > 0;
 			let contextText = "";
 
-			if (isContinuing) {
+			if (matchedBranch) {
 				// --- CONTINUE FLOW ---
-				const localBranchLine = branches.find((b) => !/^\s*remotes\//.test(b));
-				const chosenLine = (localBranchLine ?? branches[0]!).trim().replace(/^\*\s*/, "");
-				const branchName = chosenLine.replace(/^remotes\/[^/]+\//, "");
+				ctx.ui.notify(`Found existing branch: ${matchedBranch.branchName}`, "info");
 
-				const remoteLine = branches
-					.map((b) => b.trim())
-					.find((b) => b.startsWith("remotes/") && b.replace(/^remotes\/[^/]+\//, "") === branchName);
-				const remoteName = remoteLine?.match(/^remotes\/([^/]+)\//)?.[1];
-
-				ctx.ui.notify(`Found existing branch: ${branchName}`, "info");
-
-				await execCmd(pi, "git", ["checkout", branchName], cwd);
-				if (remoteName) {
-					await execCmd(pi, "git", ["pull", "--ff-only", remoteName, branchName], cwd);
+				if (matchedBranch.hasLocal) {
+					await execCmd(pi, "git", ["checkout", matchedBranch.branchName], cwd);
+				} else if (matchedBranch.remoteName) {
+					await execCmd(pi, "git", ["checkout", "-t", `${matchedBranch.remoteName}/${matchedBranch.branchName}`], cwd);
+				} else {
+					await execCmd(pi, "git", ["checkout", matchedBranch.branchName], cwd);
 				}
-				await assignIssueToSelf(forge, issueId, cwd);
+
+				if (matchedBranch.remoteName) {
+					await execCmd(pi, "git", ["pull", "--ff-only", matchedBranch.remoteName, matchedBranch.branchName], cwd);
+				}
+				await assignIssueToSelf(target, cwd);
 
 				const gitStatus = await execCmd(pi, "git", ["status"], cwd);
 				const gitLog = await execCmd(pi, "git", ["log", "-n", "3", "--oneline"], cwd).catch(
@@ -1063,30 +1166,36 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 				contextText = `${formattedIssue}\n\n#### Current Git Status\n\`\`\`\n${gitStatus}\n\`\`\`\n\n#### Recent Commits\n\`\`\`\n${gitLog}\n\`\`\``;
 			} else {
 				// --- START FLOW ---
-				const branchName = `issue/${issueId}-${slugifiedTitle}`;
-				const defaultBranch = await detectDefaultBranch(pi, cwd, forge.remote);
+				const defaultBranch = await detectDefaultBranch(pi, cwd, gitRemote);
 
-				ctx.ui.notify(`Updating ${defaultBranch} and starting ${branchName}...`, "info");
+				ctx.ui.notify(
+					gitRemote
+						? `Updating ${defaultBranch} and starting ${naming.newBranchName}...`
+						: `Starting ${naming.newBranchName} from ${defaultBranch}...`,
+					"info",
+				);
 
 				await execCmd(pi, "git", ["checkout", defaultBranch], cwd);
-				await execCmd(pi, "git", ["pull", "--ff-only", forge.remote, defaultBranch], cwd);
-				await execCmd(pi, "git", ["checkout", "-b", branchName], cwd);
+				if (gitRemote) {
+					await execCmd(pi, "git", ["pull", "--ff-only", gitRemote, defaultBranch], cwd);
+				}
+				await execCmd(pi, "git", ["checkout", "-b", naming.newBranchName], cwd);
 
-				await assignIssueToSelf(forge, issueId, cwd);
+				await assignIssueToSelf(target, cwd);
 
 				contextText = formattedIssue;
 			}
 
 			// 4. Resolve the Session
 			const sessionDir = ctx.sessionManager.getSessionDir();
-			const sessionPath = await findSessionByPrefix(sessionDir, sessionPrefix);
+			const sessionPath = await findSessionByPrefix(sessionDir, naming.sessionPrefix);
 
 			if (sessionPath) {
 				await ctx.switchSession(sessionPath, {
 					withSession: async (sessionCtx) => {
 						const currentName = sessionCtx.sessionManager.getSessionName();
-						if (currentName !== fullSessionName) {
-							(sessionCtx.sessionManager as SessionManager).appendSessionInfo(fullSessionName);
+						if (currentName !== naming.fullSessionName) {
+							(sessionCtx.sessionManager as SessionManager).appendSessionInfo(naming.fullSessionName);
 						}
 
 						await sessionCtx.sendMessage({
@@ -1099,7 +1208,7 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 			} else {
 				await ctx.newSession({
 					setup: async (sm) => {
-						sm.appendSessionInfo(fullSessionName);
+						sm.appendSessionInfo(naming.fullSessionName);
 					},
 					withSession: async (sessionCtx) => {
 						await sessionCtx.sendMessage({
@@ -1116,19 +1225,40 @@ export default function issueWorkflowExtension(pi: ExtensionAPI) {
 	}
 
 	pi.registerCommand("workon", {
-		description: "Start or continue working on a GitHub or GitLab issue",
+		description: "Start or continue working on a GitHub or GitLab issue (by number, filter, or URL)",
 		getArgumentCompletions: (argumentPrefix) => getIssueAutocompleteItems(argumentPrefix),
 		handler: async (args, ctx) => {
 			const trimmed = args.trim();
-			const directMatch = trimmed.match(/^#?(\d+)$/);
-
-			let issueId = directMatch?.[1];
-			if (!issueId) {
-				issueId = await selectIssueInteractively(ctx, trimmed || undefined);
-				if (!issueId) return;
+			const parsedUrl = parseIssueUrl(trimmed);
+			if (parsedUrl) {
+				await runWorkOnIssue({ parsedUrl }, ctx);
+				return;
 			}
 
-			await runWorkOnIssue(issueId, ctx);
+			if (looksLikeUrl(trimmed)) {
+				ctx.ui.notify(
+					"Unsupported issue URL. Expected a GitHub (.../issues/<id>) or GitLab (.../-/issues/<id> or .../-/work_items/<id>) link.",
+					"error",
+				);
+				return;
+			}
+
+			const directMatch = trimmed.match(/^#?(\d+)$/);
+			if (directMatch?.[1]) {
+				await runWorkOnIssue({ issueId: directMatch[1] }, ctx);
+				return;
+			}
+
+			const picked = await selectIssueInteractively(ctx, trimmed || undefined);
+			if (!picked) return;
+
+			const pickedUrl = parseIssueUrl(picked);
+			if (pickedUrl) {
+				await runWorkOnIssue({ parsedUrl: pickedUrl }, ctx);
+				return;
+			}
+
+			await runWorkOnIssue({ issueId: picked }, ctx);
 		},
 	});
 }

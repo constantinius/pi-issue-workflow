@@ -1,6 +1,7 @@
 {
   "name": "pi-issue-workflow",
   "version": "0.1.0",
+  "type": "module",
   "description": "GitHub & GitLab /workon issue workflow extension for Pi",
   "repository": {
     "type": "git",
@@ -14,6 +15,9 @@
     "glab",
     "issues"
   ],
+  "scripts": {
+    "test": "node --test"
+  },
   "pi": {
     "extensions": [
       "./extensions/issue-workflow.ts"
